@@ -1,0 +1,1213 @@
+diff --git a/pcsx2-libretro/AudioBatch.h b/pcsx2-libretro/AudioBatch.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4a02e524fef98b2dd3d1525d7635b9317d4273e
+--- /dev/null
++++ b/pcsx2-libretro/AudioBatch.h
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: GPL-3.0+
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++namespace LibretroCore
++{
++class AudioBatch
++{
++public:
++	void Clear() { m_offset = m_remaining = 0; }
++
++	// Only pull a new stereo block once the frontend has accepted the previous one.
++	template <typename Stream, typename Submit>
++	void Drain(Stream& stream, Submit submit)
++	{
++		auto available = stream.GetBufferedFramesRelaxed();
++		while (m_remaining || available)
++		{
++			if (!m_remaining)
++			{
++				const auto frames = stream.PullFrames(m_input.data(), std::min(available, BLOCK_FRAMES));
++				if (!frames)
++					break;
++				available -= frames;
++				for (std::size_t i = 0; i < frames * 2; ++i)
++					m_samples[i] = static_cast<std::int16_t>(std::clamp(m_input[i], -1.0f, 1.0f) * 32767.0f);
++				m_offset = 0;
++				m_remaining = frames;
++			}
++			const auto sent = std::min<std::size_t>(m_remaining, submit(m_samples.data() + m_offset * 2, m_remaining));
++			if (!sent)
++				break;
++			m_offset += sent;
++			m_remaining -= sent;
++		}
++	}
++
++private:
++	static constexpr std::uint32_t BLOCK_FRAMES = 2048;
++	std::array<float, BLOCK_FRAMES * 2> m_input;
++	std::array<std::int16_t, BLOCK_FRAMES * 2> m_samples;
++	std::size_t m_offset = 0;
++	std::size_t m_remaining = 0;
++};
++}
+diff --git a/pcsx2-libretro/FrameTiming.h b/pcsx2-libretro/FrameTiming.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..20e76ce50094c23be6b9906c2ae10981380682e7
+--- /dev/null
++++ b/pcsx2-libretro/FrameTiming.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: GPL-3.0+
++
++#pragma once
++
++#include <cmath>
++
++namespace LibretroCore
++{
++struct FrameTiming
++{
++	static constexpr double DEFAULT_FPS = 59.94;
++	double advertised = DEFAULT_FPS;
++	double last_requested = DEFAULT_FPS;
++
++	template <typename Publish>
++	void Update(double fps, Publish publish)
++	{
++		if (!(fps > 1.0) || std::abs(fps - last_requested) <= 0.25)
++			return;
++		last_requested = fps;
++		if (std::abs(fps - advertised) > 0.25 && publish(fps))
++			advertised = fps;
++	}
++};
++}
+diff --git a/pcsx2-libretro/Main.cpp b/pcsx2-libretro/Main.cpp
+index 1193679bfae02b571256b7b7c57f5f11b10044fa..e42c6838fa95c6914706e3ed58a987ce0201e972 100644
+--- a/pcsx2-libretro/Main.cpp
++++ b/pcsx2-libretro/Main.cpp
+@@ -35,6 +35,8 @@
+ #include <vector>
+ 
+ #include "libretro.h"
++#include "AudioBatch.h"
++#include "FrameTiming.h"
+ 
+ // libretro_vulkan.h pulls in vulkan.h, which only declares a platform's surface
+ // types when that platform's VK_USE_PLATFORM_* macro is already defined. The
+@@ -106,6 +108,8 @@ static retro_environment_t environ_cb;
+ static retro_video_refresh_t video_cb;
+ static retro_audio_sample_t audio_sample_cb;
+ static retro_audio_sample_batch_t audio_batch_cb;
++static LibretroCore::AudioBatch s_audio_batch;
++static LibretroCore::FrameTiming s_frame_timing;
+ static retro_input_poll_t input_poll_cb;
+ static retro_input_state_t input_state_cb;
+ static retro_log_printf_t log_cb;
+@@ -1831,7 +1835,7 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info* info)
+ 	info->geometry.max_height = VKLibretro::kMaxCanvasHeight;
+ #endif
+ 	info->geometry.aspect_ratio = 4.0f / 3.0f;
+-	info->timing.fps = 59.94;
++	info->timing.fps = s_frame_timing.advertised;
+ 	info->timing.sample_rate = 48000.0;
+ }
+ 
+@@ -1841,12 +1845,15 @@ RETRO_API void retro_set_controller_port_device(unsigned port, unsigned device)
+ 
+ RETRO_API void retro_reset(void)
+ {
++	s_audio_batch.Clear();
+ 	if (VMManager::HasValidVM())
+ 		VMManager::SetState(VMState::Resetting);
+ }
+ 
+ RETRO_API bool retro_load_game(const struct retro_game_info* game)
+ {
++	s_audio_batch.Clear();
++	s_frame_timing = {};
+ 	int format = RETRO_PIXEL_FORMAT_XRGB8888;
+ 	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format))
+ 	{
+@@ -2161,6 +2168,8 @@ RETRO_API bool retro_load_game_special(unsigned game_type, const struct retro_ga
+ 
+ RETRO_API void retro_unload_game(void)
+ {
++	s_audio_batch.Clear();
++	s_frame_timing = {};
+ 	// The frontend replays the last set_image indefinitely (menu background,
+ 	// duped frames) — retract it and wait for the GPU before the VM teardown
+ 	// below destroys the textures it points at.
+@@ -2389,40 +2398,18 @@ RETRO_API void retro_run(void)
+ 	// frequency (PAL 50Hz, progressive modes), update the frontend.
+ 	if (VMManager::HasValidVM())
+ 	{
+-		static float reported_fps = 59.94f;
+-		const float fps = VMManager::GetFrameRate();
+-		if (fps > 1.0f && std::abs(fps - reported_fps) > 0.25f)
+-		{
+-			reported_fps = fps;
++		s_frame_timing.Update(VMManager::GetFrameRate(), [](double fps) {
+ 			struct retro_system_av_info av;
+ 			retro_get_system_av_info(&av);
+ 			av.timing.fps = fps;
+-			environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av);
+-		}
++			return environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &av);
++		});
+ 	}
+ 
+ 	// M3 audio: drain whatever SPU2 mixed since the last retro_run out of the
+ 	// (null-backend) stream ring and hand it to the frontend.
+ 	if (AudioStream* stream = SPU2::GetOutputStream())
+-	{
+-		static AudioStream::SampleType fbuf[2048 * 2];
+-		static s16 abuf[2048 * 2];
+-		u32 frames;
+-		while ((frames = stream->PullFrames(fbuf, 2048)) > 0)
+-		{
+-			for (u32 i = 0; i < frames * 2; i++)
+-				abuf[i] = static_cast<s16>(std::clamp(fbuf[i], -1.0f, 1.0f) * 32767.0f);
+-			const s16* p = abuf;
+-			while (frames > 0)
+-			{
+-				const size_t sent = audio_batch_cb(p, frames);
+-				p += sent * 2;
+-				frames -= static_cast<u32>(sent);
+-				if (!sent)
+-					break;
+-			}
+-		}
+-	}
++		s_audio_batch.Drain(*stream, audio_batch_cb);
+ }
+ 
+ // Fixed upper bound: SaveState_DownloadState uses a 64 MiB working buffer;
+@@ -2529,6 +2516,9 @@ RETRO_API bool retro_unserialize(const void* data, size_t size)
+ 		GLLibretro::SetPacing(true);
+ #endif
+ 
++	if (ok)
++		s_audio_batch.Clear();
++
+ 	return ok;
+ }
+ 
+diff --git a/platforms/android/app/src/main/cpp/native-lib.cpp b/platforms/android/app/src/main/cpp/native-lib.cpp
+index f46690758ed4e052187b9abd4573545b60569982..c945a59e30ac252627bd1a1bf5c091339075b5ea 100644
+--- a/platforms/android/app/src/main/cpp/native-lib.cpp
++++ b/platforms/android/app/src/main/cpp/native-lib.cpp
+@@ -2,6 +2,9 @@
+ #include <android/native_window_jni.h>
+ #include <android/log.h>
+ #include <unistd.h>
++#include <cerrno>
++#include <linux/fs.h>
++#include <sys/syscall.h>
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <mutex>
+@@ -1107,6 +1110,22 @@ Java_kr_co_iefriends_pcsx2_NativeApp_isHardwareRenderer(JNIEnv *env, jclass claz
+     return GSIsHardwareRenderer() ? JNI_TRUE : JNI_FALSE;
+ }
+ 
++// On update, keep the installed directory reachable throughout the swap. The caller
++// owns stagedPath and removes the old contents there only after the exchange succeeds.
++extern "C" JNIEXPORT jint JNICALL
++Java_kr_co_iefriends_pcsx2_NativeApp_commitDriverDirectory(
++    JNIEnv* env, jclass, jstring stagedPath, jstring installedPath) {
++    const std::string staged = GetJavaString(env, stagedPath);
++    const std::string installed = GetJavaString(env, installedPath);
++    if (rename(staged.c_str(), installed.c_str()) == 0)
++        return 0;
++    if (errno != ENOTEMPTY && errno != EEXIST)
++        return errno;
++    if (syscall(SYS_renameat2, AT_FDCWD, staged.c_str(), AT_FDCWD, installed.c_str(), RENAME_EXCHANGE) == 0)
++        return 0;
++    return errno;
++}
++
+ // Custom Vulkan driver pin. Called from Main.applyRendererPrefs BEFORE the
+ // VM starts so the first MTGS::Open (which triggers Vulkan::LoadVulkanLibrary)
+ // picks up the custom driver. Empty strings revert to the system loader.
+diff --git a/platforms/android/app/src/main/java/com/armsx2/CustomDriver.kt b/platforms/android/app/src/main/java/com/armsx2/CustomDriver.kt
+index 6f7ae03210b97983aab10ea9393b5b0c08e6e941..1c7dfbed638aabd35e35b35170ab1647f4e2c986 100644
+--- a/platforms/android/app/src/main/java/com/armsx2/CustomDriver.kt
++++ b/platforms/android/app/src/main/java/com/armsx2/CustomDriver.kt
+@@ -15,6 +15,7 @@ import org.json.JSONObject
+ import java.io.File
+ import java.io.FileOutputStream
+ import java.io.InputStream
++import java.nio.file.Files
+ import java.util.zip.ZipInputStream
+ 
+ /**
+@@ -556,9 +557,14 @@ object CustomDriver {
+      *  drivers/<id>/. */
+     private fun installFromStream(context: Context, id: String, stream: InputStream): InstalledDriver? {
+         val targetDir = File(driversRoot(context), id)
+-        val tmpDir = File(driversRoot(context), "$id.tmp").also {
+-            if (it.exists()) it.deleteRecursively()
+-            it.mkdirs()
++        // Keep in-progress drivers out of listInstalled(), including after process death.
++        val stagingRoot = File(context.filesDir, "driver-staging")
++        val tmpDir = try {
++            Files.createDirectories(stagingRoot.toPath())
++            Files.createTempDirectory(stagingRoot.toPath(), "install-").toFile()
++        } catch (e: java.io.IOException) {
++            Log.w(TAG, "install: could not create staging directory", e)
++            return null
+         }
+ 
+         try {
+@@ -627,10 +633,11 @@ object CustomDriver {
+             return null
+         }
+ 
+-        if (targetDir.exists()) targetDir.deleteRecursively()
+-        if (!tmpDir.renameTo(targetDir)) {
+-            Log.w(TAG, "install: rename $tmpDir -> $targetDir failed")
+-            tmpDir.deleteRecursively()
++        val error = NativeApp.commitDriverDirectory(tmpDir.absolutePath, targetDir.absolutePath)
++        // After an exchange tmpDir holds the previous version. On failure it holds only the candidate.
++        tmpDir.deleteRecursively()
++        if (error != 0) {
++            Log.w(TAG, "install: could not commit $targetDir (errno=$error)")
+             return null
+         }
+         File(targetDir, "cache").mkdirs()
+diff --git a/platforms/android/app/src/main/java/kr/co/iefriends/pcsx2/NativeApp.java b/platforms/android/app/src/main/java/kr/co/iefriends/pcsx2/NativeApp.java
+index 178485aa39e1cbf41fcddfce00e0f605a50d255e..e2adebf32b83aced5ada214dfdb9e57965ba4cb8 100644
+--- a/platforms/android/app/src/main/java/kr/co/iefriends/pcsx2/NativeApp.java
++++ b/platforms/android/app/src/main/java/kr/co/iefriends/pcsx2/NativeApp.java
+@@ -637,6 +637,8 @@ public class NativeApp {
+ 		String driverDir, String driverName,
+ 		String redirectDir, String hookLibDir);
+ 
++	public static native int commitDriverDirectory(String stagedPath, String installedPath);
++
+ 	public static native void setPadVibration(boolean isonoff);
+ 	public static native void setPadButton(int index, int range, boolean iskeypressed);
+ 	/** Local co-op: like setPadButton but routes to PS2 controller port 0 (Player 1)
+diff --git a/platforms/ios/Bridge/ARMSX2Bridge+SaveStates.mm b/platforms/ios/Bridge/ARMSX2Bridge+SaveStates.mm
+index 44f2708a40e87ceaa0dab0ba3bcf01f9b01b3da2..6c792c4dc98e6fa7cbcb80ae1e84dd5a32686d9a 100644
+--- a/platforms/ios/Bridge/ARMSX2Bridge+SaveStates.mm
++++ b/platforms/ios/Bridge/ARMSX2Bridge+SaveStates.mm
+@@ -77,15 +77,25 @@ static NSData* ARMSX2ReadSaveStatePreviewPNG(const std::string& path)
+     if (!zf)
+         return nil;
+ 
+-    auto zff = zip_fopen_managed(zf.get(), "Screenshot.png", 0);
+-    if (!zff)
++    zip_stat_t stat;
++    zip_stat_init(&stat);
++    if (zip_stat(zf.get(), "Screenshot.png", 0, &stat) != 0 || !(stat.valid & ZIP_STAT_SIZE) ||
++        stat.size == 0 || stat.size > kMaxPreviewBytes)
+         return nil;
+ 
+-    std::optional<std::vector<u8>> data = ReadBinaryFileInZip(zff.get());
+-    if (!data.has_value() || data->empty() || data->size() > kMaxPreviewBytes)
++    auto zff = zip_fopen_managed(zf.get(), "Screenshot.png", 0);
++    if (!zff)
+         return nil;
+-
+-    return [NSData dataWithBytes:data->data() length:data->size()];
++    NSMutableData* data = [NSMutableData dataWithLength:static_cast<NSUInteger>(stat.size)];
++    auto* bytes = static_cast<u8*>(data.mutableBytes);
++    for (zip_uint64_t offset = 0; offset < stat.size;) {
++        const auto count = zip_fread(zff.get(), bytes + offset, stat.size - offset);
++        if (count <= 0)
++            return nil;
++        offset += static_cast<zip_uint64_t>(count);
++    }
++    u8 extra;
++    return zip_fread(zff.get(), &extra, 1) == 0 ? data : nil;
+ }
+ 
+ static NSString* ARMSX2SanitizedBackupPathComponent(NSString* value)
+@@ -159,19 +169,23 @@ static NSInteger ARMSX2BackupAssignedMemoryCards(const char* reason, s32 stateSl
+     const long long timestamp = static_cast<long long>(llround([[NSDate date] timeIntervalSince1970] * 1000.0));
+     NSString* backupDirName = [NSString stringWithFormat:@"%lld-%@-%08X-slot%02d-%s",
+                                                         timestamp, safeSerial, crc, stateSlot, reason ? reason : "state"];
+-    NSString* backupDir = [backupRoot stringByAppendingPathComponent:backupDirName];
++    NSString* finalDir = [backupRoot stringByAppendingPathComponent:backupDirName];
++    NSString* stagingName = [@".partial-" stringByAppendingString:NSUUID.UUID.UUIDString];
++    NSString* backupDir = [backupRoot stringByAppendingPathComponent:stagingName];
+     if (![fm createDirectoryAtPath:backupDir withIntermediateDirectories:YES attributes:nil error:&mkdirError]) {
+         NSLog(@"[ARMSX2 iOS SaveState] memcard backup directory failed path=%@ error=%@",
+               backupDir, mkdirError.localizedDescription ?: @"unknown");
+         return 0;
+     }
+ 
++    NSInteger expected = 0;
+     NSInteger copied = 0;
+     constexpr size_t numMemoryCardSlots = sizeof(EmuConfig.Mcd) / sizeof(EmuConfig.Mcd[0]);
+     for (size_t i = 0; i < numMemoryCardSlots; i++) {
+         if (!EmuConfig.Mcd[i].Enabled || EmuConfig.Mcd[i].Filename.empty())
+             continue;
+ 
++        ++expected;
+         const std::string source = EmuConfig.FullpathToMcd(static_cast<uint>(i));
+         NSString* sourcePath = ARMSX2NSStringFromStdString(source);
+         BOOL isDirectory = NO;
+@@ -184,18 +198,39 @@ static NSInteger ARMSX2BackupAssignedMemoryCards(const char* reason, s32 stateSl
+         NSError* copyError = nil;
+         if ([fm copyItemAtPath:sourcePath toPath:targetPath error:&copyError])
+             copied++;
+-        else
++        else {
++            [fm removeItemAtPath:targetPath error:nil];
+             NSLog(@"[ARMSX2 iOS SaveState] memcard backup failed slot=%zu source=%@ error=%@",
+                   i + 1, sourcePath, copyError.localizedDescription ?: @"unknown");
++        }
+     }
+ 
+     if (copied == 0) {
+         [fm removeItemAtPath:backupDir error:nil];
+-    } else {
+-        ARMSX2PruneOldMemcardBackups(backupRoot, 6);
+-        NSLog(@"[ARMSX2 iOS SaveState] memcard backup complete reason=%s slot=%d copied=%ld dir=%@",
+-              reason ? reason : "state", stateSlot, static_cast<long>(copied), backupDir);
++        return 0;
++    }
++    if (copied != expected) {
++        // Keep recoverable cards in a separate rotation, outside the six complete backups.
++        NSString* partialRoot = [backupRoot stringByAppendingPathExtension:@"partial"];
++        NSString* partialDir = [partialRoot stringByAppendingPathComponent:backupDirName];
++        if ([fm createDirectoryAtPath:partialRoot withIntermediateDirectories:YES attributes:nil error:nil] &&
++            renamex_np(backupDir.fileSystemRepresentation, partialDir.fileSystemRepresentation, RENAME_EXCL) == 0) {
++            ARMSX2PruneOldMemcardBackups(partialRoot, 6);
++        } else {
++            [fm removeItemAtPath:backupDir error:nil];
++        }
++        NSLog(@"[ARMSX2 iOS SaveState] incomplete memcard backup copied=%ld expected=%ld",
++              static_cast<long>(copied), static_cast<long>(expected));
++        return 0;
+     }
++    if (renamex_np(backupDir.fileSystemRepresentation, finalDir.fileSystemRepresentation, RENAME_EXCL) != 0) {
++        NSLog(@"[ARMSX2 iOS SaveState] could not publish memcard backup dir=%@", finalDir);
++        [fm removeItemAtPath:backupDir error:nil];
++        return 0;
++    }
++    ARMSX2PruneOldMemcardBackups(backupRoot, 6);
++    NSLog(@"[ARMSX2 iOS SaveState] memcard backup complete reason=%s slot=%d copied=%ld dir=%@",
++          reason ? reason : "state", stateSlot, static_cast<long>(copied), finalDir);
+ 
+     return copied;
+ }
+@@ -296,12 +331,47 @@ void ARMSX2IOSCompleteGameBoot(const std::string& game, bool loadLastSaveState)
+         Host::OSD_QUICK_DURATION);
+ }
+ 
++static ARMSX2SaveStateSlotInfo* ARMSX2ReadSlotInfo(const std::string& serial, u32 crc, s32 slot, bool includePreview)
++{
++    const std::string path = VMManager::GetSaveStateFileName(serial.c_str(), crc, slot);
++    const BOOL occupied = !path.empty() && FileSystem::FileExists(path.c_str());
++    NSString *nsPath = ARMSX2NSStringFromStdString(path);
++
++    ARMSX2SaveStateSlotInfo *info = [ARMSX2SaveStateSlotInfo new];
++    info.slot = slot;
++    info.occupied = occupied;
++    info.filePath = nsPath;
++    info.fileName = ARMSX2NSStringFromStringView(Path::GetFileName(path));
++
++    if (occupied) {
++        NSDictionary<NSFileAttributeKey, id> *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:nsPath error:nil];
++        info.modifiedDate = attrs[NSFileModificationDate];
++        if (includePreview)
++            info.previewPNGData = ARMSX2ReadSaveStatePreviewPNG(path);
++    }
++
++    return info;
++}
++
+ @implementation ARMSX2Bridge (SaveStates)
+ 
+ + (BOOL)hasValidSaveStateGame {
+     return ARMSX2GetCurrentSaveStateIdentity(nullptr, nullptr);
+ }
+ 
+++ (nullable ARMSX2SaveStateSlotInfo *)saveStateMetadataForSlot:(NSInteger)slot {
++    std::string serial;
++    u32 crc = 0;
++    if (slot < VMManager::SAVESTATE_SLOT_AUTOSAVE || slot == -1 || slot > VMManager::NUM_SAVE_STATE_SLOTS ||
++        !ARMSX2GetCurrentSaveStateIdentity(&serial, &crc))
++        return nil;
++    return ARMSX2ReadSlotInfo(serial, crc, static_cast<s32>(slot), false);
++}
++
+++ (nullable NSData *)readSaveStatePreviewAtPath:(NSString *)path {
++    return ARMSX2ReadSaveStatePreviewPNG(path.fileSystemRepresentation);
++}
++
+ + (nonnull NSArray<ARMSX2SaveStateSlotInfo *> *)saveStateSlots {
+     std::string serial;
+     u32 crc = 0;
+@@ -309,30 +379,13 @@ void ARMSX2IOSCompleteGameBoot(const std::string& game, bool loadLastSaveState)
+         return @[];
+ 
+     NSMutableArray<ARMSX2SaveStateSlotInfo *> *slots = [NSMutableArray arrayWithCapacity:VMManager::NUM_SAVE_STATE_SLOTS + 2];
+-    NSFileManager *fm = [NSFileManager defaultManager];
+ 
+     // -2 is the core's Auto-save file and 0 is Quick Save. Neither was ever a numbered slot on
+     // iOS, so neither can hold an older manual save that an automatic write would replace.
+     for (s32 slot = VMManager::SAVESTATE_SLOT_AUTOSAVE; slot <= VMManager::NUM_SAVE_STATE_SLOTS; slot++) {
+         if (slot == -1)
+             continue;
+-        const std::string path = VMManager::GetSaveStateFileName(serial.c_str(), crc, slot);
+-        const BOOL occupied = !path.empty() && FileSystem::FileExists(path.c_str());
+-        NSString *nsPath = ARMSX2NSStringFromStdString(path);
+-
+-        ARMSX2SaveStateSlotInfo *info = [ARMSX2SaveStateSlotInfo new];
+-        info.slot = slot;
+-        info.occupied = occupied;
+-        info.filePath = nsPath;
+-        info.fileName = ARMSX2NSStringFromStringView(Path::GetFileName(path));
+-
+-        if (occupied) {
+-            NSDictionary<NSFileAttributeKey, id> *attrs = [fm attributesOfItemAtPath:nsPath error:nil];
+-            info.modifiedDate = attrs[NSFileModificationDate];
+-            info.previewPNGData = ARMSX2ReadSaveStatePreviewPNG(path);
+-        }
+-
+-        [slots addObject:info];
++        [slots addObject:ARMSX2ReadSlotInfo(serial, crc, slot, true)];
+     }
+ 
+     return slots;
+diff --git a/platforms/ios/Bridge/ARMSX2Bridge.h b/platforms/ios/Bridge/ARMSX2Bridge.h
+index 3ba11d7aaeaebff5c5df882b59278822549d1cdb..8c1452f5e1a790c77fdc0aa76eb9c06e03f7b563 100644
+--- a/platforms/ios/Bridge/ARMSX2Bridge.h
++++ b/platforms/ios/Bridge/ARMSX2Bridge.h
+@@ -352,6 +352,8 @@ typedef void (^ARMSX2RetroAchievementsCompletion)(BOOL success, NSString * _Nonn
+ // Save states
+ + (BOOL)hasValidSaveStateGame;
+ + (nonnull NSArray<ARMSX2SaveStateSlotInfo *> *)saveStateSlots;
+++ (nullable ARMSX2SaveStateSlotInfo *)saveStateMetadataForSlot:(NSInteger)slot NS_SWIFT_NAME(saveStateMetadata(slot:));
+++ (nullable NSData *)readSaveStatePreviewAtPath:(nonnull NSString *)path NS_SWIFT_NAME(readSaveStatePreview(path:));
+ /// `backupToken` names the older state the save moved to .backup, or is nil when the slot was empty.
+ + (void)saveStateToSlot:(NSInteger)slot
+              completion:(nullable void (^)(BOOL saved, NSString *_Nullable backupToken))completion
+diff --git a/platforms/ios/Runtime/SceneDelegate+VMThread.mm b/platforms/ios/Runtime/SceneDelegate+VMThread.mm
+index d764875679baa5115f867f1005dc4758a65dd069..fde7b40a5c32f7654136426510777c721787084e 100644
+--- a/platforms/ios/Runtime/SceneDelegate+VMThread.mm
++++ b/platforms/ios/Runtime/SceneDelegate+VMThread.mm
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <atomic>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <mutex>
+@@ -41,9 +42,7 @@ static dispatch_source_t s_jitKeepaliveTimer = nil;
+ static std::mutex s_jitKeepaliveMutex;
+ static std::atomic<bool> s_jitExpired{false};
+ 
+-// s_vmInitComplete is false from just before CPUThreadInitialize until it returns, and the
+-// init watchdog polls it for 15 seconds. s_vmThreadShouldExit wakes the boot loop so it can
+-// exit when revalidation replaces the thread with a new one.
++// Published for the idle prewarm and validation paths. The watchdog belongs to one worker.
+ static std::atomic<bool> s_vmInitComplete{false};
+ static std::atomic<bool> s_vmThreadShouldExit{false};
+ static std::atomic<bool> s_idleVMPrewarmResolved{false};
+@@ -83,8 +82,24 @@ extern "C" bool ARMSX2_IsIdleVMPrewarmResolved()
+ 
+ // The backend is fixed for a CPU thread's lifetime, so switching between JIT and
+ // interpreter needs a full CPUThreadShutdown/CPUThreadInitialize cycle.
++static bool s_vmInitTimedOut = false; // guarded by s_vmMutex
+ static bool s_vmThreadUsesJIT = false; // guarded by s_vmMutex
+ 
++static void ARMSX2ReturnFromTimedOutInit(bool reportError)
++{
++    dispatch_async(dispatch_get_main_queue(), ^{
++        {
++            std::lock_guard<std::mutex> lock(s_vmMutex);
++            if (!s_vmInitTimedOut)
++                return; // A later startup already owns the UI.
++        }
++        if (reportError)
++            Host::ReportErrorAsync("VM Init Timeout",
++                "Emulator startup timed out. If it stays busy, relaunch the app before trying again.");
++        [[NSNotificationCenter defaultCenter] postNotificationName:ARMSX2iOSReturnToMenu object:nil];
++    });
++}
++
+ static void ARMSX2StopJITKeepalive()
+ {
+     std::lock_guard<std::mutex> lock(s_jitKeepaliveMutex);
+@@ -129,6 +144,19 @@ static void ARMSX2StartJITKeepalive()
+ // dual-map, or legacy mprotect depending on what iOS/LiveContainer permits.
+ - (void)checkJITAndStartVM {
+ #if !TARGET_OS_SIMULATOR
++    // An existing startup owns the backend until initialization and teardown finish.
++    {
++        std::lock_guard<std::mutex> lock(s_vmMutex);
++        if (s_vmThreadCreated && !s_vmInitComplete.load(std::memory_order_acquire)) {
++            if (s_vmInitTimedOut) {
++                ARMSX2ReturnFromTimedOutInit(false);
++            } else if (!s_vmThreadShouldExit.load()) {
++                s_requestVMStop.store(false);
++                s_requestVMBoot.store(true);
++            }
++            return;
++        }
++    }
+     // Do not change the process-wide backend request underneath an active VM.
+     if (s_vmThreadActive.load(std::memory_order_acquire)) {
+         [self startVMThread];
+@@ -173,6 +201,11 @@ static void ARMSX2StartJITKeepalive()
+ 
+ - (void)prepareVMThreadForIdle {
+ #if !TARGET_OS_SIMULATOR
++    {
++        std::lock_guard<std::mutex> lock(s_vmMutex);
++        if (s_vmThreadCreated)
++            return;
++    }
+     ARMSX2ApplyJITScriptProtocol("idle-vm-prewarm");
+     const bool jitAlive = DarwinMisc::IsJITAvailable() && DarwinMisc::ValidateJITAlive();
+     if (!jitAlive) {
+@@ -200,6 +233,9 @@ static void ARMSX2StartJITKeepalive()
+             return;
+         }
+ 
++        if (s_vmThreadCreated && s_vmInitTimedOut)
++            return;
++
+         if (requestBoot) {
+             // Signal the persistent thread to boot. Idle preparation deliberately
+             // leaves this false so the initialized worker blocks in its wait loop.
+@@ -252,12 +288,16 @@ static void ARMSX2StartJITKeepalive()
+             s_requestVMBoot.store(false);
+             s_vmThreadShouldExit.store(true);
+             s_vmCV.notify_one();
+-            s_vmCV.wait(lk, [] { return !s_vmThreadCreated; });
++            s_vmCV.wait(lk, [] { return !s_vmThreadCreated || s_vmInitTimedOut; });
++            if (s_vmThreadCreated)
++                return;
+         }
+ 
+         s_requestVMBoot.store(requestBoot);
+         s_requestVMStop.store(false);
+         s_vmThreadShouldExit.store(false);
++        s_vmInitComplete.store(false, std::memory_order_release);
++        s_vmInitTimedOut = false;
+         s_vmThreadCreated = true;
+         s_vmThreadUsesJIT = requestedJIT;
+     }
+@@ -281,42 +321,39 @@ static void ARMSX2StartJITKeepalive()
+         }
+         // Init watchdog: if CPUThreadInitialize hangs (a Universal TXM prepare that never
+         // traps), show an error and return to the menu instead of a black screen.
+-        s_vmInitComplete.store(false, std::memory_order_release);
+-        std::thread watchdog([]() {
+-            for (int i = 0; i < 150; i++) // 15 seconds at 100ms intervals
+-            {
+-                if (s_vmInitComplete.load(std::memory_order_acquire))
+-                    return;
+-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+-            }
+-            if (!s_vmInitComplete.load(std::memory_order_acquire))
+-            {
+-                std::fprintf(stderr, "@@BOOT_FAIL@@ reason=vm_init_timeout stage=cpu_thread_initialize\n");
+-                std::fflush(stderr);
+-                dispatch_async(dispatch_get_main_queue(), ^{
+-                    Host::ReportErrorAsync("JIT Init Timeout",
+-                        "JIT memory setup took too long. This is a known issue with the Universal TXM "
+-                        "protocol on iOS 26. Try Settings → Emulator → JIT Script → Legacy, or relaunch "
+-                        "via StikDebug.");
+-                    [[NSNotificationCenter defaultCenter] postNotificationName:ARMSX2iOSReturnToMenu object:nil];
+-                });
+-                ARMSX2ResolveIdleVMPrewarm();
+-                std::lock_guard<std::mutex> lk(s_vmMutex);
+-                s_vmThreadCreated = false;
+-            }
++        std::condition_variable initCV;
++        bool initReturned = false;
++        std::thread watchdog([&]() {
++            std::unique_lock<std::mutex> lock(s_vmMutex);
++            if (initCV.wait_for(lock, std::chrono::seconds(15), [&] { return initReturned; }))
++                return;
++            s_vmInitTimedOut = true;
++            s_requestVMBoot.store(false);
++            s_vmCV.notify_all();
++            lock.unlock();
++            std::fprintf(stderr, "@@BOOT_FAIL@@ reason=vm_init_timeout stage=cpu_thread_initialize\n");
++            ARMSX2ReturnFromTimedOutInit(true);
++            ARMSX2ResolveIdleVMPrewarm();
+         });
+-        watchdog.detach();
+         const bool cpuInitOk = VMManager::Internal::CPUThreadInitialize();
+-        s_vmInitComplete.store(true, std::memory_order_release);
++        bool timedOut;
++        {
++            std::lock_guard<std::mutex> lock(s_vmMutex);
++            initReturned = true;
++            timedOut = s_vmInitTimedOut;
++        }
++        initCV.notify_one();
++        watchdog.join();
+         ARMSX2ResolveIdleVMPrewarm();
+-        // Benign race: a watchdog firing between init finishing and here has already reset
+-        // s_vmThreadCreated and shown "JIT Init Timeout". The cost is one extra dialog, and
+-        // the thread still blocks on its wait predicate.
+-        if (!cpuInitOk) {
+-            std::fprintf(stderr, "@@BOOT_THREAD_INIT@@ ok=0\n");
+-            std::fflush(stderr);
+-            Console.Error("VM Thread: CPUThreadInitialize failed.");
++        if (!cpuInitOk || timedOut) {
++            if (cpuInitOk)
++                VMManager::Internal::CPUThreadShutdown();
++            else {
++                std::fprintf(stderr, "@@BOOT_THREAD_INIT@@ ok=0\n");
++                Console.Error("VM Thread: CPUThreadInitialize failed.");
++            }
+             std::lock_guard<std::mutex> lk(s_vmMutex);
++            s_vmInitComplete.store(true, std::memory_order_release);
+             s_vmThreadCreated = false;
+             s_vmThreadUsesJIT = false;
+             s_vmCV.notify_all();
+@@ -326,6 +363,7 @@ static void ARMSX2StartJITKeepalive()
+         std::fflush(stderr);
+         {
+             std::lock_guard<std::mutex> lk(s_vmMutex);
++            s_vmInitComplete.store(true, std::memory_order_release);
+             s_vmThreadUsesJIT = !DarwinMisc::iPSX2_FORCE_EE_INTERP;
+         }
+         ARMSX2StartJITKeepalive(); // JIT acquired — start idle-period validation
+diff --git a/platforms/ios/Swift/App/ARMSX2DeepLinkHandler.swift b/platforms/ios/Swift/App/ARMSX2DeepLinkHandler.swift
+index eb6278e5fd6328e24062c97a800668d0539eab58..de210a2cae3f794484548e933c7b43287393e1f1 100644
+--- a/platforms/ios/Swift/App/ARMSX2DeepLinkHandler.swift
++++ b/platforms/ios/Swift/App/ARMSX2DeepLinkHandler.swift
+@@ -235,7 +235,7 @@ enum ARMSX2DeepLinkHandler {
+     static func handle(_ url: URL) -> Bool {
+         Task { @MainActor in
+             if !ARMSX2DeepLinkHandler.handle(url) {
+-                FileImportHandler.shared.handleURL(url)
++                await FileImportHandler.shared.handleURL(url)
+             }
+         }
+         return true
+diff --git a/platforms/ios/Swift/Gameplay/GameplayShortcutCoordinator.swift b/platforms/ios/Swift/Gameplay/GameplayShortcutCoordinator.swift
+index 462abafc380a2a06a9092f1b497d69260077567f..e607912688ae33a50d0785c72dd65d31e91270e3 100644
+--- a/platforms/ios/Swift/Gameplay/GameplayShortcutCoordinator.swift
++++ b/platforms/ios/Swift/Gameplay/GameplayShortcutCoordinator.swift
+@@ -86,7 +86,7 @@ final class GameplayShortcutCoordinator {
+ 
+     /// Saves to Quick Save at once. Saving over the last one leaves it one Undo away.
+     private func requestSaveToLastState() {
+-        guard let quick = ARMSX2Bridge.saveStateSlots().first(where: { $0.slot == SaveStateSlot.quickSlot }) else {
++        guard let quick = ARMSX2Bridge.saveStateMetadata(slot: SaveStateSlot.quickSlot) else {
+             feedback.presentRetroAchievementsToast(
+                 title: settings.localized("Save states are not ready yet."),
+                 message: settings.localized(
+@@ -98,21 +98,24 @@ final class GameplayShortcutCoordinator {
+             return
+         }
+         let previous = SaveStateMetadataStore.shared.metadata(for: SaveStateFile(quick))
++        let filePath = quick.filePath
+         let fileName = quick.fileName
+         let slot = quick.slot
+         saveStateUndo.finishIfTouching(slot: slot)
+         beginSaveStateShortcutOperation()
+         ARMSX2Bridge.saveState(toSlot: slot) { [self] success, backupToken in
+             Task { @MainActor in
+-                finishSaveStateShortcutOperation()
++                defer { finishSaveStateShortcutOperation() }
+                 guard success,
+-                      let saved = ARMSX2Bridge.saveStateSlots().first(where: { $0.slot == slot })
+-                        .map(SaveStateFile.init) else {
++                      let info = ARMSX2Bridge.saveStateMetadata(slot: slot), info.filePath == filePath else {
+                     feedback.presentImportantStatusMessage(
+                         "\(settings.localized("Quick Save")): \(settings.localized("Try again after gameplay has fully loaded."))"
+                     )
+                     return
+                 }
++                let saved = SaveStateFile(info)
++                let preview = await Self.readPreview(path: filePath)
++                guard ARMSX2Bridge.saveStateMetadata(slot: slot)?.filePath == filePath else { return }
+                 SaveStateMetadataStore.shared.recordSave(
+                     of: saved,
+                     playedSeconds: ARMSX2Bridge.currentGamePlayedSeconds(),
+@@ -123,7 +126,7 @@ final class GameplayShortcutCoordinator {
+                     showQuickSaveUndo(
+                         .overwrite(slot: slot, backupToken: backupToken, fileName: fileName, previous: previous),
+                         verb: settings.localized("Replaced"),
+-                        preview: saved.preview,
++                        preview: preview,
+                         undoLabel: "Undo save over %@"
+                     )
+                 } else {
+@@ -134,7 +137,7 @@ final class GameplayShortcutCoordinator {
+                         duration: nil,
+                         categoryTitle: settings.localized("Save Game State"),
+                         symbolName: "square.stack.3d.up.fill",
+-                        imageData: saved.preview
++                        imageData: preview
+                     )
+                 }
+             }
+@@ -155,7 +158,7 @@ final class GameplayShortcutCoordinator {
+             return
+         }
+ 
+-        guard let quick = ARMSX2Bridge.saveStateSlots().first(where: { $0.slot == SaveStateSlot.quickSlot }),
++        guard let quick = ARMSX2Bridge.saveStateMetadata(slot: SaveStateSlot.quickSlot),
+               quick.occupied else {
+             feedback.presentRetroAchievementsToast(
+                 title: settings.localized("No Quick Save yet"),
+@@ -166,7 +169,8 @@ final class GameplayShortcutCoordinator {
+             )
+             return
+         }
+-        let preview = quick.previewPNGData
++        let filePath = quick.filePath
++        let slot = quick.slot
+         beginSaveStateShortcutOperation()
+         ARMSX2Bridge.loadState(
+             fromSlot: quick.slot,
+@@ -174,8 +178,13 @@ final class GameplayShortcutCoordinator {
+             keepingUndo: true
+         ) { [self] success, undoPath in
+             Task { @MainActor in
+-                finishSaveStateShortcutOperation()
++                defer { finishSaveStateShortcutOperation() }
+                 if success, let undoPath {
++                    let preview = await Self.readPreview(path: filePath)
++                    guard ARMSX2Bridge.saveStateMetadata(slot: slot)?.filePath == filePath else {
++                        ARMSX2Bridge.discardUndoLoadState(atPath: undoPath)
++                        return
++                    }
+                     SaveStateAutoSave.shared.restart()
+                     showQuickSaveUndo(
+                         .load(path: undoPath),
+@@ -192,6 +201,12 @@ final class GameplayShortcutCoordinator {
+         }
+     }
+ 
++    private static func readPreview(path: String) async -> Data? {
++        await Task.detached(priority: .userInitiated) {
++            ARMSX2Bridge.readSaveStatePreview(path: path)
++        }.value
++    }
++
+     private func showQuickSaveUndo(
+         _ action: SaveStateUndoModel.Action,
+         verb: String,
+diff --git a/platforms/ios/Swift/Library/BIOSListView.swift b/platforms/ios/Swift/Library/BIOSListView.swift
+index c7d96d69e331c811059b86358ab23d1469f0928e..4c507e838faaee3127c315f0e916a5699188006b 100644
+--- a/platforms/ios/Swift/Library/BIOSListView.swift
++++ b/platforms/ios/Swift/Library/BIOSListView.swift
+@@ -713,27 +713,29 @@ struct BIOSListView: View {
+     }
+ 
+     private func importBIOSFiles(_ urls: [URL], allowReplacingExistingFiles: Bool) {
+-        fileImporter.handleURLs(
+-            urls,
+-            preferredDestination: .bios,
+-            allowReplacingExistingFiles: allowReplacingExistingFiles
+-        )
+-        let importMessage = fileImporter.lastImportMessage
+-        loadBIOSes { refreshedEntries in
+-            if let guidance = nonBootableImportGuidance(for: urls) {
+-                let message = [importMessage, guidance]
++        Task { @MainActor in
++            await fileImporter.handleURLs(
++                urls,
++                preferredDestination: .bios,
++                allowReplacingExistingFiles: allowReplacingExistingFiles
++            )
++            let importMessage = fileImporter.lastImportMessage
++            loadBIOSes { refreshedEntries in
++                if let guidance = nonBootableImportGuidance(for: urls) {
++                    let message = [importMessage, guidance]
++                        .compactMap { $0 }
++                        .joined(separator: "\n")
++                    fileImporter.presentImportResult(message)
++                } else if !refreshedEntries.contains(where: { $0.valid }),
++                          !urls.isEmpty {
++                    let message = [
++                        importMessage,
++                        "No bootable PS2 BIOS was found. Import a valid PS2 BIOS dump before starting games."
++                    ]
+                     .compactMap { $0 }
+                     .joined(separator: "\n")
+-                fileImporter.presentImportResult(message)
+-            } else if !refreshedEntries.contains(where: { $0.valid }),
+-                      !urls.isEmpty {
+-                let message = [
+-                    importMessage,
+-                    "No bootable PS2 BIOS was found. Import a valid PS2 BIOS dump before starting games."
+-                ]
+-                .compactMap { $0 }
+-                .joined(separator: "\n")
+-                fileImporter.presentImportResult(message)
++                    fileImporter.presentImportResult(message)
++                }
+             }
+         }
+     }
+diff --git a/platforms/ios/Swift/Library/FileImportHandler.swift b/platforms/ios/Swift/Library/FileImportHandler.swift
+index 8bcd62efdbe1e32d25877f94dffe562cca71e99a..c56fadde5dec0fbded8220697cbcf9ae137e3986 100644
+--- a/platforms/ios/Swift/Library/FileImportHandler.swift
++++ b/platforms/ios/Swift/Library/FileImportHandler.swift
+@@ -45,8 +45,8 @@ final class FileImportHandler {
+     private init() {}
+ 
+     @discardableResult
+-    func handleURL(_ url: URL) -> [ImportedGame] {
+-        handleURLs([url], preferredDestination: .automatic)
++    func handleURL(_ url: URL) async -> [ImportedGame] {
++        await handleURLs([url], preferredDestination: .automatic)
+     }
+ 
+     @discardableResult
+@@ -54,8 +54,8 @@ final class FileImportHandler {
+         _ urls: [URL],
+         preferredDestination: ImportDestination = .automatic,
+         allowReplacingExistingFiles: Bool = true
+-    ) -> [ImportedGame] {
+-        importURLs(
++    ) async -> [ImportedGame] {
++        await importURLs(
+             urls,
+             preferredDestination: preferredDestination,
+             allowReplacingExistingFiles: allowReplacingExistingFiles
+@@ -67,14 +67,14 @@ final class FileImportHandler {
+         _ urls: [URL],
+         preferredDestination: ImportDestination = .automatic,
+         allowReplacingExistingFiles: Bool = true
+-    ) -> [ImportedGame] {
++    ) async -> [ImportedGame] {
+         var imported: [String] = []
+         var importedGames: [ImportedGame] = []
+         var rejected: [String] = []
+         var failed: [String] = []
+ 
+         for url in urls {
+-            switch importFile(
++            switch await importFile(
+                 url,
+                 preferredDestination: preferredDestination,
+                 allowReplacingExistingFiles: allowReplacingExistingFiles
+@@ -166,7 +166,7 @@ final class FileImportHandler {
+         _ url: URL,
+         preferredDestination: ImportDestination,
+         allowReplacingExistingFiles: Bool
+-    ) -> ImportResult {
++    ) async -> ImportResult {
+         let accessing = url.startAccessingSecurityScopedResource()
+         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+ 
+@@ -224,23 +224,19 @@ final class FileImportHandler {
+             return .unsupported(message: Self.unsupportedAutomaticImportMessage(for: fileName))
+         }
+ 
+-        // Create directory if needed
+-        try? FileManager.default.createDirectory(atPath: destDir, withIntermediateDirectories: true)
+-
+         let destPath = (destDir as NSString).appendingPathComponent(fileName)
+-
+-        // Copy file
++        let destination = URL(fileURLWithPath: destPath)
+         do {
+-            if FileManager.default.fileExists(atPath: destPath) {
+-                guard allowReplacingExistingFiles else {
+-                    return .failure("\(fileName) already exists. Import it again and choose Replace to overwrite the current copy.")
+-                }
+-                try FileManager.default.removeItem(atPath: destPath)
+-            }
+-            try ImportFileCopier.copy(from: url, to: URL(fileURLWithPath: destPath))
++            try await Task.detached(priority: .userInitiated) {
++                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(),
++                                                        withIntermediateDirectories: true)
++                try ImportFileCopier.copy(from: url, to: destination, replacing: allowReplacingExistingFiles)
++            }.value
+             NSLog("[ARMSX2 iOS Import] %@ imported: %@ -> %@", category, fileName, destPath)
+             let importedGame = category == "Game" ? ImportedGame(name: fileName, fileURL: URL(fileURLWithPath: destPath)) : nil
+             return .success("\(category) imported: \(fileName)", importedGame: importedGame)
++        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(EEXIST) {
++            return .failure("\(fileName) already exists. Import it again and choose Replace to overwrite the current copy.")
+         } catch {
+             NSLog("[ARMSX2 iOS Import] failed: %@ -> %@ error=%@", fileName, destPath, error.localizedDescription)
+             return .failure("\(fileName): \(error.localizedDescription)")
+diff --git a/platforms/ios/Swift/Library/GameLibraryControllerCoordinator+Launch.swift b/platforms/ios/Swift/Library/GameLibraryControllerCoordinator+Launch.swift
+index 5fab885c7c73649e8966299ed6a7d0cc9dadec7d..9c65f22b70a9b8e70eee38c36fe4b8525205ddde 100644
+--- a/platforms/ios/Swift/Library/GameLibraryControllerCoordinator+Launch.swift
++++ b/platforms/ios/Swift/Library/GameLibraryControllerCoordinator+Launch.swift
+@@ -406,14 +406,16 @@ extension GameLibraryControllerCoordinator {
+     }
+ 
+     func importGames(_ urls: [URL], allowReplacingExistingFiles: Bool) {
+-        let importedGames = library.importGames(
+-            urls,
+-            allowReplacingExistingFiles: allowReplacingExistingFiles
+-        )
+-        if !importedGames.isEmpty,
+-           controllerInput != nil,
+-           !usesLandscapeCoverFlow {
+-            libraryScrollRestoreState.requestTopRestore()
++        Task { @MainActor in
++            let importedGames = await library.importGames(
++                urls,
++                allowReplacingExistingFiles: allowReplacingExistingFiles
++            )
++            if !importedGames.isEmpty,
++               controllerInput != nil,
++               !usesLandscapeCoverFlow {
++                libraryScrollRestoreState.requestTopRestore()
++            }
+         }
+     }
+ 
+diff --git a/platforms/ios/Swift/Library/GameLibraryModel.swift b/platforms/ios/Swift/Library/GameLibraryModel.swift
+index 52b10ac3ec72e10f9d4f893356317374da7f4c3d..d9e6361b5df2931587096642579156006615b7b1 100644
+--- a/platforms/ios/Swift/Library/GameLibraryModel.swift
++++ b/platforms/ios/Swift/Library/GameLibraryModel.swift
+@@ -371,8 +371,8 @@ final class GameLibraryModel {
+         return ("Delete Game", success ? settings.localized("Game deleted.") : settings.localized("Could not delete this game file."))
+     }
+ 
+-    func importGames(_ urls: [URL], allowReplacingExistingFiles: Bool) -> [FileImportHandler.ImportedGame] {
+-        let importedGames = fileImporter.importURLs(
++    func importGames(_ urls: [URL], allowReplacingExistingFiles: Bool) async -> [FileImportHandler.ImportedGame] {
++        let importedGames = await fileImporter.importURLs(
+             urls,
+             preferredDestination: .game,
+             allowReplacingExistingFiles: allowReplacingExistingFiles
+diff --git a/platforms/ios/Swift/Library/ImportFileCopier.swift b/platforms/ios/Swift/Library/ImportFileCopier.swift
+index da981f34c04d2fc75c878edcae31d30815c27678..73c8650130bc2e1d970ddbdedb8c1b1ce8711c02 100644
+--- a/platforms/ios/Swift/Library/ImportFileCopier.swift
++++ b/platforms/ios/Swift/Library/ImportFileCopier.swift
+@@ -1,32 +1,49 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ import Foundation
++import Darwin
+ 
+ enum ImportFileCopier {
+     private static let streamBufferSize = 1024 * 1024
+ 
+-    static func copy(from sourceURL: URL, to destinationURL: URL) throws {
++    static func copy(from sourceURL: URL, to destinationURL: URL, replacing: Bool = false) throws {
++        let fm = FileManager.default
++        if sourceURL.resolvingSymlinksInPath().standardizedFileURL == destinationURL.resolvingSymlinksInPath().standardizedFileURL,
++           fm.fileExists(atPath: sourceURL.path) {
++            return
++        }
++        if !replacing && fm.fileExists(atPath: destinationURL.path) {
++            throw NSError(domain: NSPOSIXErrorDomain, code: Int(EEXIST))
++        }
++
++        let stagedURL = streamingTemporaryURL(for: destinationURL)
++        defer { try? fm.removeItem(at: stagedURL) }
+         do {
+-            try FileManager.default.copyItem(at: sourceURL, to: destinationURL)
++            try fm.copyItem(at: sourceURL, to: stagedURL)
+         } catch {
+-            NSLog("[ARMSX2 iOS Import] copyItem failed for %@, retrying with streaming copy: %@",
+-                  sourceURL.lastPathComponent, error.localizedDescription)
+-            try copyByStreaming(from: sourceURL, to: destinationURL)
++            try? fm.removeItem(at: stagedURL)
++            try copyByStreaming(from: sourceURL, to: stagedURL)
++        }
++
++        let result = replacing
++            ? Darwin.rename(stagedURL.path, destinationURL.path)
++            : renamex_np(stagedURL.path, destinationURL.path, UInt32(RENAME_EXCL))
++        if result != 0 {
++            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+         }
+     }
+ 
+     private static func copyByStreaming(from sourceURL: URL, to destinationURL: URL) throws {
+-        let temporaryURL = streamingTemporaryURL(for: destinationURL)
+         var sourceHandle: FileHandle?
+         var destinationHandle: FileHandle?
+ 
+         do {
+             let source = try FileHandle(forReadingFrom: sourceURL)
+             sourceHandle = source
+-            guard FileManager.default.createFile(atPath: temporaryURL.path, contents: nil) else {
+-                throw temporaryFileCreationError(at: temporaryURL)
++            guard FileManager.default.createFile(atPath: destinationURL.path, contents: nil) else {
++                throw temporaryFileCreationError(at: destinationURL)
+             }
+-            let destination = try FileHandle(forWritingTo: temporaryURL)
++            let destination = try FileHandle(forWritingTo: destinationURL)
+             destinationHandle = destination
+ 
+             while true {
+@@ -41,12 +58,9 @@ enum ImportFileCopier {
+             destinationHandle = nil
+             try source.close()
+             sourceHandle = nil
+-
+-            try FileManager.default.moveItem(at: temporaryURL, to: destinationURL)
+         } catch {
+             try? destinationHandle?.close()
+             try? sourceHandle?.close()
+-            try? FileManager.default.removeItem(at: temporaryURL)
+             throw error
+         }
+     }
+diff --git a/platforms/ios/scripts/tests/test_ios_import_replacement.py b/platforms/ios/scripts/tests/test_ios_import_replacement.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1396a039e24111aae380113d55cb5b8a7f1764b5
+--- /dev/null
++++ b/platforms/ios/scripts/tests/test_ios_import_replacement.py
+@@ -0,0 +1,46 @@
++"""Importing over an existing file must leave one usable copy after success or failure."""
++
++import pathlib
++import shutil
++import subprocess
++import tempfile
++import unittest
++
++
++COPIER = pathlib.Path(__file__).resolve().parents[2] / "Swift/Library/ImportFileCopier.swift"
++
++
++@unittest.skipUnless(shutil.which("xcrun"), "requires the macOS Swift toolchain")
++class ImportReplacementTests(unittest.TestCase):
++    def test_publish_and_rollback(self):
++        with tempfile.TemporaryDirectory() as work:
++            root = pathlib.Path(work)
++            main = root / "main.swift"
++            main.write_text("""
++import Foundation
++
++let root = URL(fileURLWithPath: CommandLine.arguments[1])
++let dest = root.appendingPathComponent("game.iso")
++let source = root.appendingPathComponent("new.iso")
++let old = Data([1, 2, 3])
++let new = Data([4, 5, 6])
++try old.write(to: dest)
++try new.write(to: source)
++
++func expectFailure(_ operation: () throws -> Void) {
++    do { try operation(); fatalError("expected the import to fail") } catch {}
++}
++expectFailure { try ImportFileCopier.copy(from: source, to: dest) }
++expectFailure { try ImportFileCopier.copy(from: root.appendingPathComponent("missing"), to: dest, replacing: true) }
++try ImportFileCopier.copy(from: dest, to: dest, replacing: true)
++let before = try Data(contentsOf: dest)
++precondition(before == old)
++try ImportFileCopier.copy(from: source, to: dest, replacing: true)
++let after = try Data(contentsOf: dest)
++precondition(after == new)
++let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path)
++precondition(!remaining.contains(where: { $0.hasSuffix(".tmp") }))
++""")
++            binary = root / "test"
++            subprocess.run(["xcrun", "swiftc", str(COPIER), str(main), "-o", str(binary)], check=True)
++            subprocess.run([str(binary), str(root)], check=True)
+diff --git a/tests/ctest/core/CMakeLists.txt b/tests/ctest/core/CMakeLists.txt
+index 920a80e936b208dca9fb710294a779f7d6be8eca..b3c930ca78c7b96a733074773ef7b7028e421808 100644
+--- a/tests/ctest/core/CMakeLists.txt
++++ b/tests/ctest/core/CMakeLists.txt
+@@ -48,6 +48,7 @@ add_pcsx2_test(core_test
+ 	trigger_rest_deadzone_tests.cpp
+ 	shared_word_tests.cpp
+ 	audio_stream_tests.cpp
++	libretro_frontend_tests.cpp
+ 	IopThreadTestSupport.h
+ 	SifRestartTestSupport.h
+ 	StubHostTasks.h
+diff --git a/tests/ctest/core/libretro_frontend_tests.cpp b/tests/ctest/core/libretro_frontend_tests.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b20dcbc71518988cbfd4ed1c2530097896483f9c
+--- /dev/null
++++ b/tests/ctest/core/libretro_frontend_tests.cpp
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: GPL-3.0+
++
++#include "../../../pcsx2-libretro/AudioBatch.h"
++#include "../../../pcsx2-libretro/FrameTiming.h"
++#include <gtest/gtest.h>
++#include <vector>
++
++namespace
++{
++struct StereoSource
++{
++	std::uint32_t remaining = 4;
++	std::uint32_t GetBufferedFramesRelaxed() const { return remaining; }
++	std::uint32_t PullFrames(float* out, std::uint32_t limit)
++	{
++		const auto frames = std::min({remaining, limit, 2u});
++		for (std::uint32_t i = 0; i < frames; ++i)
++		{
++			out[2 * i] = static_cast<float>(5 - remaining + i) / 4;
++			out[2 * i + 1] = -out[2 * i];
++		}
++		remaining -= frames;
++		return frames;
++	}
++};
++
++TEST(LibretroAudioBatch, RetriesUnsentStereoFramesInOrder)
++{
++	StereoSource stream;
++	LibretroCore::AudioBatch batch;
++	std::vector<std::int16_t> samples;
++	std::size_t capacity = 1;
++	const auto submit = [&](const std::int16_t* data, std::size_t frames) {
++		const auto accepted = std::min(capacity, frames);
++		samples.insert(samples.end(), data, data + accepted * 2);
++		capacity -= accepted;
++		return accepted;
++	};
++	batch.Drain(stream, submit);
++	EXPECT_EQ(stream.remaining, 2u);
++	batch.Drain(stream, submit);
++	EXPECT_EQ(stream.remaining, 2u);
++	capacity = 3;
++	batch.Drain(stream, submit);
++	EXPECT_EQ(samples, (std::vector<std::int16_t>{8191, -8191, 16383, -16383, 24575, -24575, 32767, -32767}));
++}
++
++TEST(LibretroAudioBatch, ClearsPendingAudioAtSessionBoundary)
++{
++	StereoSource stream;
++	LibretroCore::AudioBatch batch;
++	batch.Drain(stream, [](auto*, auto) { return 0u; });
++	batch.Clear();
++	stream.remaining = 0;
++	batch.Drain(stream, [](auto*, auto) { ADD_FAILURE(); return 0u; });
++}
++
++TEST(LibretroFrameTiming, EachPalGameAdvertisesItsRate)
++{
++	LibretroCore::FrameTiming timing;
++	unsigned updates = 0;
++	for (unsigned game = 0; game < 2; ++game)
++	{
++		timing = {};
++		EXPECT_DOUBLE_EQ(timing.advertised, 59.94);
++		for (int frame = 0; frame < 3; ++frame)
++			timing.Update(50.0, [&](double fps) { ++updates; return fps == 50.0; });
++		EXPECT_DOUBLE_EQ(timing.advertised, 50.0);
++	}
++	EXPECT_EQ(updates, 2u);
++}
++
++TEST(LibretroFrameTiming, RejectedRateIsNotAdvertisedOrRepeatedEveryFrame)
++{
++	LibretroCore::FrameTiming timing;
++	unsigned attempts = 0;
++	const auto reject = [&](double) { ++attempts; return false; };
++	timing.Update(50.0, reject);
++	timing.Update(50.0, reject);
++	EXPECT_EQ(attempts, 1u);
++	EXPECT_DOUBLE_EQ(timing.advertised, 59.94);
++	timing.Update(59.94, reject);
++	timing.Update(50.0, [](double) { return true; });
++	EXPECT_DOUBLE_EQ(timing.advertised, 50.0);
++}
++}
