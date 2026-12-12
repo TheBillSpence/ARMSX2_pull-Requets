@@ -1,0 +1,122 @@
+name: PR 1152 validation
+on:
+  push:
+    branches: [mobile-stability-ci]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  libretro-tests:
+    name: Audio and frame timing regression tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile and run tests
+        run: |
+          gtest=3rdparty/googletest/googletest
+          c++ -std=c++17 -O2 -pthread -I"$gtest/include" -I"$gtest" \
+            tests/ctest/core/libretro_frontend_tests.cpp \
+            "$gtest/src/gtest-all.cc" "$gtest/src/gtest_main.cc" \
+            -o "$RUNNER_TEMP/libretro-tests"
+          "$RUNNER_TEMP/libretro-tests"
+  ios:
+    name: iOS import regression and unsigned IPA
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Select Xcode and check SDK
+        run: |
+          if [ -d /Applications/Xcode_26.5.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.5.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! xcrun --sdk iphoneos --find metal; then
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+          xcrun --sdk iphoneos --find metal
+      - name: Run import replacement regression
+        run: python3 -m unittest discover -s platforms/ios/scripts/tests -p test_ios_import_replacement.py -v
+      - name: Install core build dependencies
+        run: |
+          command -v ninja >/dev/null || brew install ninja
+          rustup target add aarch64-apple-ios
+      - name: Build the prebuilt core
+        run: platforms/ios/scripts/build-ios-core.sh device
+      - name: Configure unsigned iOS app
+        working-directory: platforms/ios
+        run: cmake -G Xcode -B build/device -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 -DARMSX2_REAL_DEVICE=ON
+      - name: Build iPhone app
+        working-directory: platforms/ios
+        run: cmake --build build/device --config Release -- -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+      - name: Package test IPA
+        run: |
+          app=$(find platforms/ios/build/device -name ARMSX2iOS.app -type d | head -1)
+          test -n "$app"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          ditto "$app" "$RUNNER_TEMP/ipa/Payload/ARMSX2iOS.app"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$GITHUB_WORKSPACE/ARMSX2-PR1152-unsigned.ipa" Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ARMSX2-PR1152-unsigned
+          path: ARMSX2-PR1152-unsigned.ipa
+          if-no-files-found: error
+  android:
+    name: Android APK
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: platforms/android
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # The action's default is "tools platform-tools"; Google removed the
+          # legacy "tools" package, so installing it fails the whole job.
+          packages: platform-tools
+
+      # NDK matches the default pinned in build.gradle.kts; cmake 3.31.6 matches the pin in
+      # build.gradle.kts. 3.22.1 (AGP's default) is the shaderc deps' exact
+      # cmake_minimum_required floor and fails to configure spirv-tools.
+      - name: Install NDK + CMake
+        run: yes | sdkmanager "ndk;29.0.14206865" "cmake;3.31.6" >/dev/null || true
+
+      # shaderc's SPIRV-Tools/glslang/etc. are fetched on demand (not vendored,
+      # not submodules), so `submodules: recursive` above does not provide them.
+      - name: Fetch shaderc third-party deps
+        run: python3 app/src/main/cpp/3rdparty/shaderc/utils/git-sync-deps
+
+      # librashader is built by cargo for the Android target; the runner's
+      # rustup only ships the host std, so the cargo step dies with
+      # "error[E0463]: can't find crate for `core`" without this.
+      - name: Install Rust Android target
+        run: rustup target add aarch64-linux-android
+
+      - name: Build release APK
+        run: ./gradlew :app:assembleRelease --stacktrace
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: armsx2-android-arm64
+          path: platforms/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+
